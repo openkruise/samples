@@ -52,6 +52,7 @@ type session struct {
 	busy                            bool
 	turn                            chatTurn
 	pendingAuthorization            *pendingGitHubAuthorization
+	githubAuthorizationCompleted    bool
 }
 
 // pendingGitHubAuthorization 由 app.mu 保护。

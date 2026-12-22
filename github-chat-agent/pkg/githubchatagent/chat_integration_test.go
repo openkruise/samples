@@ -280,9 +280,9 @@ func testChatGitHubUser(t *testing.T, scenario string) {
 		}
 		script := request(http.MethodGet, "/github-authorization.js", "")
 		if script.Code != http.StatusOK || !strings.HasPrefix(script.Header().Get("Content-Type"), "text/javascript") ||
-			!strings.Contains(script.Body.String(), `window.open(link.href, '_blank', 'noopener,noreferrer')`) ||
+			!strings.Contains(script.Body.String(), `window.open(link.href, '_blank', 'popup,width=600,height=760,noopener,noreferrer')`) ||
 			strings.Contains(script.Body.String(), "about:blank") || strings.Contains(script.Body.String(), launch) {
-			t.Fatal("authorization script must open the rendered link directly without an intermediate blank window or an embedded URL")
+			t.Fatal("authorization script must open the rendered link directly in a 600 by 760 popup with no opener or referrer")
 		}
 
 		if scenario == "needs_authorization" {
@@ -310,8 +310,9 @@ func testChatGitHubUser(t *testing.T, scenario string) {
 			}
 			const tampered = "fixture-tampered-continuation"
 			w := callback(http.MethodGet, callbackPath(state, tampered), "test-session")
-			if w.Code != http.StatusBadGateway || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), tampered) || strings.Contains(w.Body.String(), "fixture-upstream-detail") || authorized.Load() || completions.Load() != 1 {
-				t.Fatal("identity service rejection must leave the turn pending and return only a generic error")
+			if w.Code != http.StatusBadGateway || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), tampered) || strings.Contains(w.Body.String(), "fixture-upstream-detail") || authorized.Load() || completions.Load() != 1 ||
+				!strings.Contains(w.Body.String(), "GitHub 授权未完成") || strings.Contains(w.Body.String(), "<script") {
+				t.Fatal("identity service rejection must leave the turn pending and show a generic error without closing the window")
 			}
 			waitForPage("去 GitHub 授权</a>")
 		}
@@ -340,14 +341,34 @@ func testChatGitHubUser(t *testing.T, scenario string) {
 		if w := callback(http.MethodGet, validCallback, "test-session"); w.Code != http.StatusForbidden || completions.Load() != 2 {
 			t.Fatal("a concurrent callback must not submit a second completion POST")
 		}
+		const successPath = "/github/authorization-success"
+		if w := request(http.MethodGet, successPath, ""); w.Code != http.StatusForbidden {
+			t.Fatalf("the success page must not be shown before backend confirmation, got HTTP %d", w.Code)
+		}
 		release()
 		select {
 		case w := <-result:
-			if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/" || w.Header().Get("Referrer-Policy") != "no-referrer" || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), completion) {
-				t.Fatalf("completion must redirect to the clean home URL without exposing query parameters, got HTTP %d", w.Code)
+			if w.Code != http.StatusSeeOther || w.Header().Get("Location") != successPath || w.Header().Get("Referrer-Policy") != "no-referrer" || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), completion) {
+				t.Fatalf("completion must redirect to a separate success page without OAuth parameters, got HTTP %d, Location %q", w.Code, w.Header().Get("Location"))
 			}
 		case <-time.After(4 * time.Second):
 			t.Fatal("successful completion did not return")
+		}
+		if w := callback(http.MethodGet, successPath, "other-session"); w.Code != http.StatusForbidden {
+			t.Fatalf("another session must not see the success page, got HTTP %d", w.Code)
+		}
+		success := request(http.MethodGet, successPath, "")
+		page := success.Body.String()
+		if success.Code != http.StatusOK || !strings.Contains(success.Header().Get("Content-Security-Policy"), "script-src 'self'") ||
+			!strings.Contains(page, "GitHub 授权完成") || !strings.Contains(page, "请关闭此窗口，回到原聊天页") ||
+			!strings.Contains(page, `<script src="/github-authorization-success.js" defer></script>`) ||
+			strings.Contains(page, "<form") || strings.Contains(page, "请求 ID") || strings.Contains(page, state) || strings.Contains(page, completion) {
+			t.Fatal("the independent success page must offer automatic closing and a manual fallback without rendering chat or OAuth data")
+		}
+		closeScript := request(http.MethodGet, "/github-authorization-success.js", "")
+		if closeScript.Code != http.StatusOK || !strings.HasPrefix(closeScript.Header().Get("Content-Type"), "text/javascript") ||
+			!strings.Contains(closeScript.Body.String(), "GitHub 授权完成，正在关闭…") || !strings.Contains(closeScript.Body.String(), "window.close()") {
+			t.Fatal("the success page's script must show the closing notice and attempt to close its own window")
 		}
 		if w := callback(http.MethodGet, validCallback, "test-session"); w.Code != http.StatusForbidden || completions.Load() != 2 {
 			t.Fatal("a completed callback must not be replayable")

@@ -202,6 +202,7 @@ func (a *app) runChat(s *session, turn chatTurn) {
 		}
 		s.turn, s.message, s.busy = turn, message, !done
 		if required != nil {
+			s.githubAuthorizationCompleted = false
 			s.pendingAuthorization = &pendingGitHubAuthorization{turnID: turn.ID, required: required, ctx: ctx}
 			s.authorizationURL = string(required.AuthorizationURL)
 		} else {
@@ -309,11 +310,16 @@ func (a *app) completeGitHubAuthorization(w http.ResponseWriter, r *http.Request
 	err = a.sdk.CompleteResourceOAuth2Authorization(sdk.WithUserSession(ctx, s.user), pending.required, identityapi.Sensitive(state), identityapi.Sensitive(completion))
 
 	a.mu.Lock()
-	if a.sessions[s.user.ID] == s && s.turn.ID == pending.turnID && s.pendingAuthorization == pending {
+	if a.sessions[s.user.ID] == s && s.ctx.Err() == nil {
 		if err == nil {
-			s.pendingAuthorization, s.authorizationURL = nil, ""
-		} else {
-			pending.submitting = false
+			s.githubAuthorizationCompleted = true
+		}
+		if s.turn.ID == pending.turnID && s.pendingAuthorization == pending {
+			if err == nil {
+				s.pendingAuthorization, s.authorizationURL = nil, ""
+			} else {
+				pending.submitting = false
+			}
 		}
 	}
 	a.mu.Unlock()
@@ -321,7 +327,51 @@ func (a *app) completeGitHubAuthorization(w http.ResponseWriter, r *http.Request
 		http.Error(w, "GitHub 授权未完成", http.StatusBadGateway)
 		return
 	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.Redirect(w, r, githubAuthorizationSuccessPath, http.StatusSeeOther)
+}
+
+const githubAuthorizationSuccessPath = "/github/authorization-success"
+
+const githubAuthorizationSuccessPage = `<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GitHub 授权完成</title><body>
+<p id="github-authorization-close-status" role="status">GitHub 授权完成。请关闭此窗口，回到原聊天页</p>
+<script src="/github-authorization-success.js" defer></script>
+</body></html>`
+
+func (a *app) githubAuthorizationSuccess(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	s := a.getSession(r)
+	a.mu.Lock()
+	completed := s != nil && s.ctx.Err() == nil && s.githubAuthorizationCompleted
+	a.mu.Unlock()
+	if !completed {
+		http.Error(w, "GitHub 授权未完成", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Security-Policy", w.Header().Get("Content-Security-Policy")+"; script-src 'self'")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if _, err := w.Write([]byte(githubAuthorizationSuccessPage)); err != nil {
+		klog.V(4).InfoS("GitHub authorization success page could not be written")
+	}
+}
+
+const githubAuthorizationSuccessScript = `(() => {
+  const status = document.getElementById('github-authorization-close-status');
+  const manualCloseMessage = status.textContent;
+  status.textContent = 'GitHub 授权完成，正在关闭…';
+  window.setTimeout(() => {
+    status.textContent = manualCloseMessage;
+    window.close();
+  }, 1000);
+})();
+`
+
+func serveGitHubAuthorizationSuccessScript(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	if _, err := w.Write([]byte(githubAuthorizationSuccessScript)); err != nil {
+		klog.V(4).InfoS("GitHub authorization success script could not be written")
+	}
 }
 
 func (p *pendingGitHubAuthorization) matchesState(state string) bool {
@@ -362,7 +412,7 @@ const githubAuthorizationScript = `(() => {
     if (sessionStorage.getItem(key) !== null) return;
     // 先记下尝试，刷新后不重复打开，即使这次被浏览器拦截。
     sessionStorage.setItem(key, '1');
-    window.open(link.href, '_blank', 'noopener,noreferrer');
+    window.open(link.href, '_blank', 'popup,width=600,height=760,noopener,noreferrer');
   } catch {
     // 无法记下尝试或打开授权页时，仍可使用手动链接。
   }
