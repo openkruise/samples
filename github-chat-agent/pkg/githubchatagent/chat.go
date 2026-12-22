@@ -20,10 +20,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"html/template"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -130,16 +132,16 @@ type githubProfile struct {
 }
 
 // githubUser sends the delegated token only to the fixed GitHub API endpoint.
-func (a *app) githubUser(ctx context.Context, progress func(link string)) (githubProfile, error) {
+func (a *app) githubUser(ctx context.Context, progress func(*sdk.ResourceResult)) (githubProfile, error) {
 	result, err := a.sdk.GetResourceOAuth2Token(ctx, a.cfg.CredentialProvider, a.cfg.Scopes...)
 	if err == nil && result.Kind == sdk.AuthorizationRequired {
-		progress(string(result.AuthorizationURL))
+		progress(result)
 		result, err = a.sdk.WaitForResourceOAuth2Token(ctx, a.cfg.CredentialProvider, result, a.cfg.Scopes...)
 	}
 	if err != nil {
 		return githubProfile{}, errors.New("委托获取失败或等待结束，请检查身份服务状态后重试")
 	}
-	progress("")
+	progress(nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user", nil)
 	if err != nil {
 		return githubProfile{}, errors.New("GitHub 请求创建失败")
@@ -176,7 +178,8 @@ func (a *app) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	turn := chatTurn{ID: rand.Text(), Prompt: prompt}
-	s.turn, s.busy, s.message, s.authorizationURL = turn, true, "正在询问模型…", ""
+	s.turn, s.busy, s.message = turn, true, "正在询问模型…"
+	s.pendingAuthorization, s.authorizationURL = nil, ""
 	a.mu.Unlock()
 	go a.runChat(s, turn)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -186,13 +189,19 @@ func (a *app) runChat(s *session, turn chatTurn) {
 	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Minute)
 	defer cancel()
 	ctx = sdk.WithUserSession(ctx, s.user)
-	update := func(stage, message, link string, done bool) {
+	update := func(stage, message string, required *sdk.ResourceResult, done bool) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if a.sessions[s.user.ID] != s || s.ctx.Err() != nil || s.turn.ID != turn.ID {
 			return
 		}
-		s.turn, s.message, s.authorizationURL, s.busy = turn, message, link, !done
+		s.turn, s.message, s.busy = turn, message, !done
+		if required != nil {
+			s.pendingAuthorization = &pendingGitHubAuthorization{turnID: turn.ID, required: required, ctx: ctx}
+			s.authorizationURL = string(required.AuthorizationURL)
+		} else {
+			s.pendingAuthorization, s.authorizationURL = nil, ""
+		}
 		klog.InfoS("GitHub Chat Agent", "turnID", turn.ID, "stage", stage)
 	}
 	messages := []chatMessage{
@@ -201,41 +210,122 @@ func (a *app) runChat(s *session, turn chatTurn) {
 	}
 	answer, err := a.model.complete(ctx, messages, "auto")
 	if err != nil {
-		update("model_failed", err.Error(), "", true)
+		update("model_failed", err.Error(), nil, true)
 		return
 	}
 	if len(answer.ToolCalls) == 0 {
 		turn.Reply = answer.Content
-		update("answered_without_tool", "模型未调用 GitHub 工具", "", true)
+		update("answered_without_tool", "模型未调用 GitHub 工具", nil, true)
 		return
 	}
-	update("tool_requested", "模型已请求 GitHub 工具，正在获取用户委托凭据…", "", false)
-	profile, err := a.githubUser(ctx, func(link string) {
-		if link != "" {
-			update("authorization_required", "请在新窗口完成 GitHub 授权，原请求会自动继续。", link, false)
+	update("tool_requested", "模型已请求 GitHub 工具，正在获取用户委托凭据…", nil, false)
+	profile, err := a.githubUser(ctx, func(required *sdk.ResourceResult) {
+		if required != nil {
+			update("authorization_required", "请在新窗口完成 GitHub 授权，原请求会自动继续。", required, false)
 		} else {
-			update("token_ready", "已取得用户委托凭据，正在调用 GitHub…", "", false)
+			update("token_ready", "已取得用户委托凭据，正在调用 GitHub…", nil, false)
 		}
 	})
 	if err != nil {
-		update("tool_failed", err.Error(), "", true)
+		update("tool_failed", err.Error(), nil, true)
 		return
 	}
 	turn.GitHubLogin = profile.Login
-	update("github_succeeded", "GitHub 已返回结果，正在请模型作答…", "", false)
+	update("github_succeeded", "GitHub 已返回结果，正在请模型作答…", nil, false)
 	data, err := json.Marshal(profile)
 	if err != nil {
-		update("tool_result_failed", "无法编码 GitHub 工具结果", "", true)
+		update("tool_result_failed", "无法编码 GitHub 工具结果", nil, true)
 		return
 	}
 	messages = append(messages, answer, chatMessage{Role: "tool", ToolCallID: answer.ToolCalls[0].ID, Content: string(data)})
 	answer, err = a.model.complete(ctx, messages, "none")
 	if err != nil {
-		update("model_followup_failed", err.Error(), "", true)
+		update("model_followup_failed", err.Error(), nil, true)
 		return
 	}
 	turn.Reply = answer.Content
-	update("answered_with_tool", "已根据 GitHub 工具结果完成回复", "", true)
+	update("answered_with_tool", "已根据 GitHub 工具结果完成回复", nil, true)
+}
+
+func (a *app) completeGitHubAuthorization(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "不支持此请求方法", http.StatusMethodNotAllowed)
+		return
+	}
+
+	const stateBytes, maxCompletionBytes = 32, 6144
+	stateLength := base64.RawURLEncoding.EncodedLen(stateBytes)
+	rawQuery := r.URL.RawQuery
+	// 百分号编码最多占用原字节数的三倍。
+	if len(rawQuery) > 3*(len("state=&completion=")+stateLength+maxCompletionBytes) || strings.Count(rawQuery, "&") != 1 {
+		http.Error(w, "无效的 GitHub 授权回调", http.StatusBadRequest)
+		return
+	}
+	query, err := url.ParseQuery(rawQuery)
+	state, completion := query.Get("state"), query.Get("completion")
+	if err != nil || len(query) != 2 || len(query["state"]) != 1 || len(query["completion"]) != 1 ||
+		len(state) != stateLength || completion == "" || len(completion) > maxCompletionBytes {
+		http.Error(w, "无效的 GitHub 授权回调", http.StatusBadRequest)
+		return
+	}
+	if decoded, err := base64.RawURLEncoding.Strict().DecodeString(state); err != nil || len(decoded) != stateBytes {
+		http.Error(w, "无效的 GitHub 授权回调", http.StatusBadRequest)
+		return
+	}
+
+	s := a.getSession(r)
+	if s == nil {
+		http.Error(w, "GitHub 授权请求无效或已过期", http.StatusForbidden)
+		return
+	}
+	a.mu.Lock()
+	pending := s.pendingAuthorization
+	now := time.Now()
+	if a.sessions[s.user.ID] != s || !s.expires.After(now) || !s.busy || pending == nil ||
+		pending.turnID != s.turn.ID || pending.ctx.Err() != nil || pending.submitting ||
+		pending.required.ExpiresAt == nil || !pending.required.ExpiresAt.After(now) || !pending.matchesState(state) {
+		a.mu.Unlock()
+		http.Error(w, "GitHub 授权请求无效或已过期", http.StatusForbidden)
+		return
+	}
+	pending.submitting = true
+	a.mu.Unlock()
+
+	// 原轮次上下文随登录会话取消；浏览器断开也要取消这次提交。
+	ctx, cancel := context.WithCancel(pending.ctx)
+	defer cancel()
+	stop := context.AfterFunc(r.Context(), cancel)
+	defer stop()
+	if r.Context().Err() != nil {
+		cancel()
+	}
+	err = a.sdk.CompleteResourceOAuth2Authorization(sdk.WithUserSession(ctx, s.user), pending.required, identityapi.Sensitive(state), identityapi.Sensitive(completion))
+
+	a.mu.Lock()
+	if a.sessions[s.user.ID] == s && s.turn.ID == pending.turnID && s.pendingAuthorization == pending {
+		if err == nil {
+			s.pendingAuthorization, s.authorizationURL = nil, ""
+		} else {
+			pending.submitting = false
+		}
+	}
+	a.mu.Unlock()
+	if err != nil {
+		http.Error(w, "GitHub 授权未完成", http.StatusBadGateway)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (p *pendingGitHubAuthorization) matchesState(state string) bool {
+	u, err := url.Parse(string(p.required.AuthorizationURL))
+	if err != nil {
+		return false
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	return err == nil && len(query["state"]) == 1 && equal(state, query.Get("state"))
 }
 
 var chatPage = template.Must(template.New("chat").Parse(`<!doctype html>

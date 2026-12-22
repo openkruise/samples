@@ -18,6 +18,7 @@ package githubchatagent
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,17 +37,29 @@ import (
 )
 
 func TestChatAuthorizationResumesOriginalTurn(t *testing.T) {
+	for _, scenario := range []string{"needs_authorization", "already_ready", "logout_during_completion"} {
+		t.Run(scenario, func(t *testing.T) { testChatGitHubUser(t, scenario) })
+	}
+}
+
+func testChatGitHubUser(t *testing.T, scenario string) {
 	const (
-		origin = "https://chat.example.test"
-		prompt = "What is my GitHub username?"
-		plain  = "Say hello without using a tool."
+		origin     = "https://chat.example.test"
+		prompt     = "What is my GitHub username?"
+		plain      = "Say hello without using a tool."
+		state      = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+		completion = "fixture-browser-continuation"
+		launch     = "https://github.com/login/oauth/authorize?state=" + state
 	)
-	var authorized atomic.Bool
-	var modelCalls, exchanges, githubCalls atomic.Int32
+	var authorized, completing atomic.Bool
+	authorized.Store(scenario == "already_ready")
+	var modelCalls, exchanges, resourceCalls, completions, githubCalls atomic.Int32
+	completionStarted, releaseCompletion, completionCanceled := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	mux := http.NewServeMux()
 	tlsServer := httptest.NewTLSServer(mux)
 	defer tlsServer.Close()
-	launch := tlsServer.URL + "/oauth2/start?launch=test-launch"
+	release := sync.OnceFunc(func() { close(releaseCompletion) })
+	defer release()
 	write := func(w http.ResponseWriter, s string) {
 		t.Helper()
 		w.Header().Set("Content-Type", "application/json")
@@ -60,7 +74,7 @@ func TestChatAuthorizationResumesOriginalTurn(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		for _, secret := range []string{"test-agent-token", "test-id-token", "test-principal", "test-github-token", "test-launch"} {
+		for _, secret := range []string{"test-agent-token", "test-id-token", "test-principal", "test-github-token", state, completion} {
 			if bytes.Contains(body, []byte(secret)) {
 				t.Error("delegation material reached the model")
 				w.WriteHeader(http.StatusBadRequest)
@@ -108,6 +122,7 @@ func TestChatAuthorizationResumesOriginalTurn(t *testing.T) {
 		}
 	})
 	mux.HandleFunc("POST "+identityapi.GetResourceOAuth2TokenPath, func(w http.ResponseWriter, r *http.Request) {
+		resourceCalls.Add(1)
 		var input identityapi.GetResourceOAuth2TokenRequest
 		if r.Header.Get("Authorization") != "Bearer test-principal" || json.NewDecoder(r.Body).Decode(&input) != nil || input.CredentialProviderName != "github-3lo" || strings.Join(input.RequestedScopes, ",") != "read:user" {
 			t.Error("resource polling must reuse the principal and the requested provider and scope")
@@ -123,12 +138,33 @@ func TestChatAuthorizationResumesOriginalTurn(t *testing.T) {
 			t.Error("authorization fixture could not be written")
 		}
 	})
-	mux.HandleFunc("GET /oauth2/start", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("launch") != "test-launch" {
-			t.Error("unexpected authorization request")
+	mux.HandleFunc("POST "+identityapi.CompleteResourceOAuth2AuthorizationPath, func(w http.ResponseWriter, r *http.Request) {
+		completions.Add(1)
+		var input identityapi.CompleteResourceOAuth2AuthorizationRequest
+		if r.Header.Get("Authorization") != "Bearer test-principal" || json.NewDecoder(r.Body).Decode(&input) != nil || input.State != state {
+			t.Error("completion must use the original Principal Token and state")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if input.Completion != completion {
+			w.WriteHeader(http.StatusBadRequest)
+			write(w, `{"error":"fixture-upstream-detail"}`)
+			return
+		}
+		if !completing.CompareAndSwap(false, true) {
+			t.Error("completion was submitted more than once")
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		close(completionStarted)
+		select {
+		case <-r.Context().Done():
+			close(completionCanceled)
+			return
+		case <-releaseCompletion:
 		}
 		authorized.Store(true)
-		w.WriteHeader(http.StatusNoContent)
+		write(w, `{"request_id":"fixture-completion"}`)
 	})
 	mux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
 		githubCalls.Add(1)
@@ -162,9 +198,14 @@ func TestChatAuthorizationResumesOriginalTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expiry := time.Now().Add(time.Hour)
-	user := &session{user: sdk.UserSession{ID: "test-session", IDToken: "test-id-token"}, csrf: "test-csrf", expires: expiry, ctx: t.Context()}
-	a := &app{cfg: config{Origin: origin, CredentialProvider: "github-3lo", Scopes: []string{"read:user"}}, http: &upstream, model: model, sdk: identity, sessions: map[string]*session{"test-session": user}}
+	sessions := make(map[string]*session)
+	for id, duration := range map[string]time.Duration{"test-session": time.Hour, "other-session": time.Hour, "expired-session": -time.Minute} {
+		expiry := time.Now().Add(duration)
+		ctx, cancel := context.WithDeadline(t.Context(), expiry)
+		defer cancel()
+		sessions[id] = &session{user: sdk.UserSession{ID: id, IDToken: "test-id-token"}, csrf: "test-csrf", expires: expiry, ctx: ctx, cancel: cancel}
+	}
+	a := &app{cfg: config{Origin: origin, CredentialProvider: "github-3lo", Scopes: []string{"read:user"}}, http: &upstream, model: model, sdk: identity, sessions: sessions}
 	handler := a.handler()
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, origin+path, strings.NewReader(body))
@@ -194,43 +235,137 @@ func TestChatAuthorizationResumesOriginalTurn(t *testing.T) {
 		return ""
 	}
 
+	callbackPath := func(state, completion string) string {
+		return "/github/authorization-complete?" + url.Values{"state": {state}, "completion": {completion}}.Encode()
+	}
+	callback := func(method, path, cookie string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, origin+path, nil)
+		if cookie != "" {
+			r.AddCookie(&http.Cookie{Name: sessionCookie, Value: cookie})
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	waitForSignal := func(signal <-chan struct{}, description string) {
+		t.Helper()
+		select {
+		case <-signal:
+		case <-time.After(4 * time.Second):
+			t.Fatalf("timed out waiting for %s", description)
+		}
+	}
+
+	validCallback := callbackPath(state, completion)
 	post(prompt)
-	pending := waitForPage("完成 GitHub 授权</a>")
-	_, tail, _ := strings.Cut(pending, "请求 ID：<code>")
-	turnID, _, _ := strings.Cut(tail, "</code>")
-	if turnID == "" || !strings.Contains(pending, launch) || modelCalls.Load() != 1 || githubCalls.Load() != 0 {
-		t.Fatal("turn must show its authorization link before GitHub or the model follow-up")
+	var turnID string
+	if scenario != "already_ready" {
+		pending := waitForPage("完成 GitHub 授权</a>")
+		_, tail, _ := strings.Cut(pending, "请求 ID：<code>")
+		turnID, _, _ = strings.Cut(tail, "</code>")
+		if turnID == "" || !strings.Contains(pending, launch) || strings.Contains(pending, completion) || modelCalls.Load() != 1 || githubCalls.Load() != 0 {
+			t.Fatal("turn must show only its authorization link before GitHub or the model follow-up")
+		}
+		if !strings.Contains(pending, `data-turn="`+turnID+`"`) || !strings.Contains(pending, `src="/authorization-popup.js"`) {
+			t.Fatal("pending turn must enable the popup and associate it with the original turn")
+		}
+		pendingHeaders := request(http.MethodGet, "/", "").Header()
+		if !strings.Contains(pendingHeaders.Get("Content-Security-Policy"), "script-src 'self'") || pendingHeaders.Get("Referrer-Policy") != "no-referrer" {
+			t.Fatal("pending page must permit its own script without sending a referrer")
+		}
+		script := request(http.MethodGet, "/authorization-popup.js", "")
+		if script.Code != http.StatusOK || !strings.HasPrefix(script.Header().Get("Content-Type"), "text/javascript") || script.Body.String() != authorizationPopup {
+			t.Fatal("same-origin popup script is not available")
+		}
+
+		if scenario == "needs_authorization" {
+			for _, tc := range []struct {
+				name, method, path, cookie string
+				status                     int
+			}{
+				{"no_cookie", http.MethodGet, validCallback, "", http.StatusForbidden},
+				{"same_user_other_session", http.MethodGet, validCallback, "other-session", http.StatusForbidden},
+				{"expired_session", http.MethodGet, validCallback, "expired-session", http.StatusForbidden},
+				{"wrong_state", http.MethodGet, callbackPath("B"+state[1:], completion), "test-session", http.StatusForbidden},
+				{"head", http.MethodHead, validCallback, "test-session", http.StatusMethodNotAllowed},
+				{"duplicate", http.MethodGet, validCallback + "&state=" + state, "test-session", http.StatusBadRequest},
+				{"unknown", http.MethodGet, validCallback + "&next=%2Flogin", "test-session", http.StatusBadRequest},
+				{"invalid_escape", http.MethodGet, validCallback + "%GG", "test-session", http.StatusBadRequest},
+				{"invalid_state_encoding", http.MethodGet, callbackPath(state[:len(state)-1]+"9", completion), "test-session", http.StatusBadRequest},
+				{"long_completion", http.MethodGet, callbackPath(state, strings.Repeat("x", 6145)), "test-session", http.StatusBadRequest},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					w := callback(tc.method, tc.path, tc.cookie)
+					if w.Code != tc.status || w.Header().Get("Location") != "" || w.Header().Get("Referrer-Policy") != "no-referrer" || w.Header().Get("Cache-Control") != "no-store" || completions.Load() != 0 {
+						t.Fatalf("callback must be rejected locally with HTTP %d, got %d", tc.status, w.Code)
+					}
+				})
+			}
+			const tampered = "fixture-tampered-continuation"
+			w := callback(http.MethodGet, callbackPath(state, tampered), "test-session")
+			if w.Code != http.StatusBadGateway || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), tampered) || strings.Contains(w.Body.String(), "fixture-upstream-detail") || authorized.Load() || completions.Load() != 1 {
+				t.Fatal("identity service rejection must leave the turn pending and return only a generic error")
+			}
+			waitForPage("完成 GitHub 授权</a>")
+		}
+
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() { result <- callback(http.MethodGet, validCallback, "test-session") }()
+		waitForSignal(completionStarted, "the backend completion POST")
+		if scenario == "logout_during_completion" {
+			if w := request(http.MethodPost, "/logout", "csrf=test-csrf"); w.Code != http.StatusSeeOther {
+				t.Fatalf("logout returned HTTP %d", w.Code)
+			}
+			waitForSignal(completionCanceled, "the in-flight completion request to be canceled")
+			if w := callback(http.MethodGet, validCallback, "test-session"); w.Code != http.StatusForbidden || completions.Load() != 1 || authorized.Load() || githubCalls.Load() != 0 {
+				t.Fatal("the old cookie must not complete the authorization after logout")
+			}
+			select {
+			case w := <-result:
+				if w.Code != http.StatusBadGateway {
+					t.Fatalf("canceled completion returned HTTP %d", w.Code)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("canceled completion did not return")
+			}
+			return
+		}
+		if w := callback(http.MethodGet, validCallback, "test-session"); w.Code != http.StatusForbidden || completions.Load() != 2 {
+			t.Fatal("a concurrent callback must not submit a second completion POST")
+		}
+		release()
+		select {
+		case w := <-result:
+			if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/" || w.Header().Get("Referrer-Policy") != "no-referrer" || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), completion) {
+				t.Fatalf("completion must redirect to the clean home URL without exposing query parameters, got HTTP %d", w.Code)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("successful completion did not return")
+		}
+		if w := callback(http.MethodGet, validCallback, "test-session"); w.Code != http.StatusForbidden || completions.Load() != 2 {
+			t.Fatal("a completed callback must not be replayable")
+		}
 	}
-	if !strings.Contains(pending, `data-turn="`+turnID+`"`) || !strings.Contains(pending, `src="/authorization-popup.js"`) {
-		t.Fatal("pending turn must enable the popup and associate it with the original turn")
-	}
-	pendingHeaders := request(http.MethodGet, "/", "").Header()
-	if !strings.Contains(pendingHeaders.Get("Content-Security-Policy"), "script-src 'self'") || pendingHeaders.Get("Referrer-Policy") != "no-referrer" {
-		t.Fatal("pending page must permit its own script without sending a referrer")
-	}
-	script := request(http.MethodGet, "/authorization-popup.js", "")
-	if script.Code != http.StatusOK || !strings.HasPrefix(script.Header().Get("Content-Type"), "text/javascript") || script.Body.String() != authorizationPopup {
-		t.Fatal("same-origin popup script is not available")
-	}
-	resp, err := tlsServer.Client().Get(launch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := resp.Body.Close(); err != nil || resp.StatusCode != http.StatusNoContent {
-		t.Fatal("fixture authorization failed")
-	}
+
 	finished := waitForPage("Agent：Your username is fixture-octocat.")
-	if !strings.Contains(finished, "请求 ID：<code>"+turnID+"</code>") || !strings.Contains(finished, "GitHub 工具返回：<code>fixture-octocat</code>") || strings.Contains(finished, launch) || exchanges.Load() != 1 || modelCalls.Load() != 2 || githubCalls.Load() != 1 {
-		t.Fatal("authorization must resume the original turn and deliver the actual tool result exactly once")
+	if turnID != "" && !strings.Contains(finished, "请求 ID：<code>"+turnID+"</code>") {
+		t.Fatal("authorization must resume the original turn")
 	}
-	if strings.Contains(finished, `/authorization-popup.js`) {
-		t.Fatal("a completed authorization must not open another popup")
+	if !strings.Contains(finished, "GitHub 工具返回：<code>fixture-octocat</code>") || strings.Contains(finished, launch) || strings.Contains(finished, completion) || strings.Contains(finished, `/authorization-popup.js`) || exchanges.Load() != 1 || modelCalls.Load() != 2 || githubCalls.Load() != 1 {
+		t.Fatal("the finished turn must deliver the actual GitHub result exactly once and have no authorization link")
 	}
+	if scenario == "already_ready" && (completions.Load() != 0 || resourceCalls.Load() != 1) {
+		t.Fatal("ready credentials must be used without polling or submitting a completion")
+	}
+	previousResourceCalls, previousCompletions := resourceCalls.Load(), completions.Load()
 	post(plain)
+	if w := callback(http.MethodGet, validCallback, "test-session"); w.Code != http.StatusForbidden || completions.Load() != previousCompletions {
+		t.Fatal("a callback from a previous turn must not submit a completion")
+	}
 	if strings.Contains(waitForPage("Agent：Hello!"), `/authorization-popup.js`) {
 		t.Fatal("an ordinary reply must not enable the popup")
 	}
-	if exchanges.Load() != 1 || modelCalls.Load() != 3 || githubCalls.Load() != 1 {
+	if exchanges.Load() != 1 || resourceCalls.Load() != previousResourceCalls || modelCalls.Load() != 3 || githubCalls.Load() != 1 {
 		t.Fatal("a plain model reply must not request credentials or call GitHub")
 	}
 }
