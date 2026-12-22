@@ -226,7 +226,7 @@ func (a *app) runChat(s *session, turn chatTurn) {
 	update("tool_requested", "模型已请求 GitHub 工具，正在获取用户委托凭据…", nil, false)
 	profile, err := a.githubUser(ctx, func(required *sdk.ResourceResult) {
 		if required != nil {
-			update("authorization_required", "请在新窗口完成 GitHub 授权，原请求会自动继续。", required, false)
+			update("authorization_required", "请点击下方链接完成 GitHub 授权，原请求会自动继续。", required, false)
 		} else {
 			update("token_ready", "已取得用户委托凭据，正在调用 GitHub…", nil, false)
 		}
@@ -345,55 +345,13 @@ var chatPage = template.Must(template.New("chat").Parse(`<!doctype html>
 {{if .Turn.ID}}<p>请求 ID：<code>{{.Turn.ID}}</code></p><p>你：{{.Turn.Prompt}}</p>{{end}}
 {{if .Message}}<p role="status">{{.Message}}</p>{{end}}
 {{if .URL}}
-<details open id="github-authorization" data-turn="{{.Turn.ID}}">
-<summary>未看到授权窗口？</summary>
-<p><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">完成 GitHub 授权</a></p>
-</details>
-<script src="/authorization-popup.js" defer></script>
+<p><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">去 GitHub 授权</a></p>
 {{end}}
 {{if .Turn.GitHubLogin}}<p>GitHub 工具返回：<code>{{.Turn.GitHubLogin}}</code></p>{{end}}
 {{if .Turn.Reply}}<p>Agent：{{.Turn.Reply}}</p>{{end}}
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>退出当前应用会话</button></form>
 {{else}}<a href="/login">使用 Keycloak 登录</a>{{end}}
 </body></html>`))
-
-// authorizationPopup opens at most one window per turn across status-page refreshes.
-const authorizationPopup = `(() => {
-  const fallback = document.getElementById('github-authorization');
-  if (!fallback || !fallback.dataset.turn) return;
-  const link = fallback.querySelector('a');
-  if (!link || link.protocol !== 'https:') return;
-  const key = 'github-chat-agent.authorization-popup';
-  const turn = fallback.dataset.turn;
-  let popup;
-  try {
-    const state = sessionStorage.getItem(key);
-    if (state === 'opened:' + turn) {
-      fallback.open = false;
-      return;
-    }
-    if (state === 'attempted:' + turn) return;
-    sessionStorage.setItem(key, 'attempted:' + turn);
-    popup = window.open('about:blank', '_blank', 'popup,width=600,height=760');
-    if (!popup) return;
-    // Sever the opener before entering the external authorization flow.
-    popup.opener = null;
-    popup.location.replace(link.href);
-  } catch {
-    if (popup) popup.close();
-    return;
-  }
-  sessionStorage.setItem(key, 'opened:' + turn);
-  fallback.open = false;
-})();
-`
-
-func serveAuthorizationPopup(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	if _, err := w.Write([]byte(authorizationPopup)); err != nil {
-		klog.V(4).InfoS("Authorization popup script could not be written")
-	}
-}
 
 func (a *app) chatHome(w http.ResponseWriter, r *http.Request) {
 	view := struct {
@@ -407,7 +365,6 @@ func (a *app) chatHome(w http.ResponseWriter, r *http.Request) {
 		a.mu.Unlock()
 	}
 	if view.URL != "" {
-		w.Header().Set("Content-Security-Policy", w.Header().Get("Content-Security-Policy")+"; script-src 'self'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
