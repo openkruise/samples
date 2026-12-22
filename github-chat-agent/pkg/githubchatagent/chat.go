@@ -226,7 +226,7 @@ func (a *app) runChat(s *session, turn chatTurn) {
 	update("tool_requested", "模型已请求 GitHub 工具，正在获取用户委托凭据…", nil, false)
 	profile, err := a.githubUser(ctx, func(required *sdk.ResourceResult) {
 		if required != nil {
-			update("authorization_required", "请点击下方链接完成 GitHub 授权，原请求会自动继续。", required, false)
+			update("authorization_required", "请完成 GitHub 授权，原请求会自动继续。如果未自动打开授权页，请点击下方链接。", required, false)
 		} else {
 			update("token_ready", "已取得用户委托凭据，正在调用 GitHub…", nil, false)
 		}
@@ -345,13 +345,36 @@ var chatPage = template.Must(template.New("chat").Parse(`<!doctype html>
 {{if .Turn.ID}}<p>请求 ID：<code>{{.Turn.ID}}</code></p><p>你：{{.Turn.Prompt}}</p>{{end}}
 {{if .Message}}<p role="status">{{.Message}}</p>{{end}}
 {{if .URL}}
-<p><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">去 GitHub 授权</a></p>
+<p><a id="github-authorization" data-turn="{{.Turn.ID}}" href="{{.URL}}" target="_blank" rel="noopener noreferrer">去 GitHub 授权</a></p>
+<script src="/github-authorization.js" defer></script>
 {{end}}
 {{if .Turn.GitHubLogin}}<p>GitHub 工具返回：<code>{{.Turn.GitHubLogin}}</code></p>{{end}}
 {{if .Turn.Reply}}<p>Agent：{{.Turn.Reply}}</p>{{end}}
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>退出当前应用会话</button></form>
 {{else}}<a href="/login">使用 Keycloak 登录</a>{{end}}
 </body></html>`))
+
+const githubAuthorizationScript = `(() => {
+  const link = document.getElementById('github-authorization');
+  if (!link || !link.dataset.turn || link.protocol !== 'https:') return;
+  const key = 'github-chat-agent.authorization-attempt:' + link.dataset.turn;
+  try {
+    if (sessionStorage.getItem(key) !== null) return;
+    // 先记下尝试，刷新后不重复打开，即使这次被浏览器拦截。
+    sessionStorage.setItem(key, '1');
+    window.open(link.href, '_blank', 'noopener,noreferrer');
+  } catch {
+    // 无法记下尝试或打开授权页时，仍可使用手动链接。
+  }
+})();
+`
+
+func serveGitHubAuthorizationScript(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	if _, err := w.Write([]byte(githubAuthorizationScript)); err != nil {
+		klog.V(4).InfoS("GitHub authorization script could not be written")
+	}
+}
 
 func (a *app) chatHome(w http.ResponseWriter, r *http.Request) {
 	view := struct {
@@ -365,6 +388,7 @@ func (a *app) chatHome(w http.ResponseWriter, r *http.Request) {
 		a.mu.Unlock()
 	}
 	if view.URL != "" {
+		w.Header().Set("Content-Security-Policy", w.Header().Get("Content-Security-Policy")+"; script-src 'self'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

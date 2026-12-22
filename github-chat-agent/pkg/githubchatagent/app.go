@@ -251,6 +251,7 @@ func (a *app) maintainSessions() {
 func (a *app) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", a.chatHome)
+	mux.HandleFunc("GET /github-authorization.js", serveGitHubAuthorizationScript)
 	mux.HandleFunc("GET /login", a.startLogin)
 	mux.HandleFunc("GET /oidc/callback", a.callback)
 	mux.HandleFunc("GET /github/authorization-complete", a.completeGitHubAuthorization)

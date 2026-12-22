@@ -257,6 +257,9 @@ func testChatGitHubUser(t *testing.T, scenario string) {
 	}
 
 	validCallback := callbackPath(state, completion)
+	if page := request(http.MethodGet, "/", "").Body.String(); strings.Contains(page, "/github-authorization.js") {
+		t.Fatal("the page must not attempt authorization before a chat turn requires it")
+	}
 	post(prompt)
 	var turnID string
 	if scenario != "already_ready" {
@@ -266,17 +269,20 @@ func testChatGitHubUser(t *testing.T, scenario string) {
 		if turnID == "" || strings.Contains(pending, completion) || modelCalls.Load() != 1 || githubCalls.Load() != 0 {
 			t.Fatal("turn must show only its authorization link before GitHub or the model follow-up")
 		}
-		if !strings.Contains(pending, `<a href="`+launch+`" target="_blank" rel="noopener noreferrer">去 GitHub 授权</a>`) ||
-			strings.Contains(pending, `<details`) || strings.Contains(pending, `<script`) ||
+		if !strings.Contains(pending, `<a id="github-authorization" data-turn="`+turnID+`" href="`+launch+`" target="_blank" rel="noopener noreferrer">去 GitHub 授权</a>`) ||
+			!strings.Contains(pending, `<script src="/github-authorization.js" defer></script>`) ||
 			!strings.Contains(pending, `<meta http-equiv="refresh" content="2">`) {
-			t.Fatal("pending turn must show a direct link and keep refreshing without a popup script")
+			t.Fatal("pending turn must enable automatic authorization, keep the direct link visible and continue refreshing")
 		}
 		pendingHeaders := request(http.MethodGet, "/", "").Header()
-		if strings.Contains(pendingHeaders.Get("Content-Security-Policy"), "script-src") || pendingHeaders.Get("Referrer-Policy") != "no-referrer" {
-			t.Fatal("pending page must not enable scripts or send a referrer")
+		if !strings.Contains(pendingHeaders.Get("Content-Security-Policy"), "script-src 'self'") || pendingHeaders.Get("Referrer-Policy") != "no-referrer" {
+			t.Fatal("pending page must allow the same-origin script without sending a referrer")
 		}
-		if w := request(http.MethodGet, "/authorization-popup.js", ""); w.Code != http.StatusNotFound {
-			t.Fatal("the removed popup script route must not be served")
+		script := request(http.MethodGet, "/github-authorization.js", "")
+		if script.Code != http.StatusOK || !strings.HasPrefix(script.Header().Get("Content-Type"), "text/javascript") ||
+			!strings.Contains(script.Body.String(), `window.open(link.href, '_blank', 'noopener,noreferrer')`) ||
+			strings.Contains(script.Body.String(), "about:blank") || strings.Contains(script.Body.String(), launch) {
+			t.Fatal("authorization script must open the rendered link directly without an intermediate blank window or an embedded URL")
 		}
 
 		if scenario == "needs_authorization" {
@@ -355,6 +361,9 @@ func testChatGitHubUser(t *testing.T, scenario string) {
 	if !strings.Contains(finished, "GitHub 工具返回：<code>fixture-octocat</code>") || strings.Contains(finished, launch) || strings.Contains(finished, completion) || strings.Contains(finished, "去 GitHub 授权</a>") || exchanges.Load() != 1 || modelCalls.Load() != 2 || githubCalls.Load() != 1 {
 		t.Fatal("the finished turn must deliver the actual GitHub result exactly once and have no authorization link")
 	}
+	if strings.Contains(finished, "/github-authorization.js") {
+		t.Fatal("a finished turn must not attempt authorization")
+	}
 	if scenario == "already_ready" && (completions.Load() != 0 || resourceCalls.Load() != 1) {
 		t.Fatal("ready credentials must be used without polling or submitting a completion")
 	}
@@ -363,8 +372,9 @@ func testChatGitHubUser(t *testing.T, scenario string) {
 	if w := callback(http.MethodGet, validCallback, "test-session"); w.Code != http.StatusForbidden || completions.Load() != previousCompletions {
 		t.Fatal("a callback from a previous turn must not submit a completion")
 	}
-	if strings.Contains(waitForPage("Agent：Hello!"), "去 GitHub 授权</a>") {
-		t.Fatal("an ordinary reply must not show an authorization link")
+	plainPage := waitForPage("Agent：Hello!")
+	if strings.Contains(plainPage, "去 GitHub 授权</a>") || strings.Contains(plainPage, "/github-authorization.js") {
+		t.Fatal("an ordinary reply must not offer or open authorization")
 	}
 	if exchanges.Load() != 1 || resourceCalls.Load() != previousResourceCalls || modelCalls.Load() != 3 || githubCalls.Load() != 1 {
 		t.Fatal("a plain model reply must not request credentials or call GitHub")
