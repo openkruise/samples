@@ -133,12 +133,16 @@ type githubProfile struct {
 
 // githubUser sends the delegated token only to the fixed GitHub API endpoint.
 func (a *app) githubUser(ctx context.Context, progress func(*sdk.ResourceResult)) (githubProfile, error) {
+	stage := "get_resource_token"
 	result, err := a.sdk.GetResourceOAuth2Token(ctx, a.cfg.CredentialProvider, a.cfg.Scopes...)
 	if err == nil && result.Kind == sdk.AuthorizationRequired {
 		progress(result)
+		stage = "wait_for_resource_token"
 		result, err = a.sdk.WaitForResourceOAuth2Token(ctx, a.cfg.CredentialProvider, result, a.cfg.Scopes...)
 	}
 	if err != nil {
+		turnID, _ := ctx.Value(identityTurnContextKey{}).(string)
+		klog.InfoS("GitHub delegation failed", "turnID", turnID, "stage", stage)
 		return githubProfile{}, errors.New("委托获取失败或等待结束，请检查身份服务状态后重试")
 	}
 	progress(nil)
@@ -188,6 +192,7 @@ func (a *app) chat(w http.ResponseWriter, r *http.Request) {
 func (a *app) runChat(s *session, turn chatTurn) {
 	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Minute)
 	defer cancel()
+	ctx = context.WithValue(ctx, identityTurnContextKey{}, turn.ID)
 	ctx = sdk.WithUserSession(ctx, s.user)
 	update := func(stage, message string, required *sdk.ResourceResult, done bool) {
 		a.mu.Lock()

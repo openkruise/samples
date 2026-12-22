@@ -27,11 +27,14 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
+	"k8s.io/klog/v2"
 
+	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/sdk"
 )
 
@@ -115,7 +118,9 @@ func newApp(ctx context.Context, cfg config) (*app, error) {
 	if err != nil {
 		return nil, err
 	}
-	identity, err := sdk.NewClient(sdk.WithEndpoint(cfg.IdentityEndpoint), sdk.WithHTTPClient(client), sdk.WithAgentTokenSource(sdk.FileAgentTokenSource(cfg.AgentTokenFile)))
+	identityHTTP := *client
+	identityHTTP.Transport = identityDiagnosticsTransport{base: client.Transport}
+	identity, err := sdk.NewClient(sdk.WithEndpoint(cfg.IdentityEndpoint), sdk.WithHTTPClient(&identityHTTP), sdk.WithAgentTokenSource(sdk.FileAgentTokenSource(cfg.AgentTokenFile)))
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +157,51 @@ func newApp(ctx context.Context, cfg config) (*app, error) {
 			Scopes: []string{"openid", "profile"}, Endpoint: oauth2.Endpoint{AuthURL: doc.Authorization, TokenURL: doc.Token},
 		},
 	}, nil
+}
+
+type identityTurnContextKey struct{}
+
+type identityDiagnosticsTransport struct {
+	base http.RoundTripper
+}
+
+func (t identityDiagnosticsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(r)
+	switch r.URL.Path {
+	case identityapi.ExchangePrincipalTokenPath,
+		identityapi.GetResourceOAuth2TokenPath,
+		identityapi.CompleteResourceOAuth2AuthorizationPath:
+	default:
+		return resp, err
+	}
+	if err == nil && resp.StatusCode == http.StatusOK {
+		return resp, nil
+	}
+
+	turnID, _ := r.Context().Value(identityTurnContextKey{}).(string)
+	var status int
+	var requestID string
+	failure := "http_status"
+	if err != nil {
+		switch {
+		case errors.Is(err, context.Canceled):
+			failure = "canceled"
+		case errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err):
+			failure = "timeout"
+		default:
+			failure = "transport_error"
+		}
+	} else {
+		status = resp.StatusCode
+		requestID = resp.Header.Get("X-Request-ID")
+		if len(requestID) != 26 ||
+			strings.Trim(requestID, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") != "" {
+			requestID = ""
+		}
+	}
+	klog.InfoS("Identity SDK request failed", "turnID", turnID, "path", r.URL.Path,
+		"status", status, "requestID", requestID, "failure", failure)
+	return resp, err
 }
 
 func httpsURL(raw string) (*url.URL, error) {
