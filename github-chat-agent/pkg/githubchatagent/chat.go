@@ -20,12 +20,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"html/template"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -183,7 +181,7 @@ func (a *app) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	turn := chatTurn{ID: rand.Text(), Prompt: prompt}
 	s.turn, s.busy, s.message = turn, true, "正在询问模型…"
-	s.pendingAuthorization, s.authorizationURL = nil, ""
+	s.authorizationURL = ""
 	a.mu.Unlock()
 	go a.runChat(s, turn)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -202,11 +200,9 @@ func (a *app) runChat(s *session, turn chatTurn) {
 		}
 		s.turn, s.message, s.busy = turn, message, !done
 		if required != nil {
-			s.githubAuthorizationCompleted = false
-			s.pendingAuthorization = &pendingGitHubAuthorization{turnID: turn.ID, required: required, ctx: ctx}
 			s.authorizationURL = string(required.AuthorizationURL)
 		} else {
-			s.pendingAuthorization, s.authorizationURL = nil, ""
+			s.authorizationURL = ""
 		}
 		klog.InfoS("GitHub Chat Agent", "turnID", turn.ID, "stage", stage)
 	}
@@ -251,136 +247,6 @@ func (a *app) runChat(s *session, turn chatTurn) {
 	}
 	turn.Reply = answer.Content
 	update("answered_with_tool", "已根据 GitHub 工具结果完成回复", nil, true)
-}
-
-func (a *app) completeGitHubAuthorization(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "不支持此请求方法", http.StatusMethodNotAllowed)
-		return
-	}
-
-	const stateBytes, maxCompletionBytes = 32, 6144
-	stateLength := base64.RawURLEncoding.EncodedLen(stateBytes)
-	rawQuery := r.URL.RawQuery
-	// 百分号编码最多占用原字节数的三倍。
-	if len(rawQuery) > 3*(len("state=&completion=")+stateLength+maxCompletionBytes) || strings.Count(rawQuery, "&") != 1 {
-		http.Error(w, "无效的 GitHub 授权回调", http.StatusBadRequest)
-		return
-	}
-	query, err := url.ParseQuery(rawQuery)
-	state, completion := query.Get("state"), query.Get("completion")
-	if err != nil || len(query) != 2 || len(query["state"]) != 1 || len(query["completion"]) != 1 ||
-		len(state) != stateLength || completion == "" || len(completion) > maxCompletionBytes {
-		http.Error(w, "无效的 GitHub 授权回调", http.StatusBadRequest)
-		return
-	}
-	if decoded, err := base64.RawURLEncoding.Strict().DecodeString(state); err != nil || len(decoded) != stateBytes {
-		http.Error(w, "无效的 GitHub 授权回调", http.StatusBadRequest)
-		return
-	}
-
-	s := a.getSession(r)
-	if s == nil {
-		http.Error(w, "GitHub 授权请求无效或已过期", http.StatusForbidden)
-		return
-	}
-	a.mu.Lock()
-	pending := s.pendingAuthorization
-	now := time.Now()
-	if a.sessions[s.user.ID] != s || !s.expires.After(now) || !s.busy || pending == nil ||
-		pending.turnID != s.turn.ID || pending.ctx.Err() != nil || pending.submitting ||
-		pending.required.ExpiresAt == nil || !pending.required.ExpiresAt.After(now) || !pending.matchesState(state) {
-		a.mu.Unlock()
-		http.Error(w, "GitHub 授权请求无效或已过期", http.StatusForbidden)
-		return
-	}
-	pending.submitting = true
-	a.mu.Unlock()
-
-	// 原轮次上下文随登录会话取消；浏览器断开也要取消这次提交。
-	ctx, cancel := context.WithCancel(pending.ctx)
-	defer cancel()
-	stop := context.AfterFunc(r.Context(), cancel)
-	defer stop()
-	if r.Context().Err() != nil {
-		cancel()
-	}
-	err = a.sdk.CompleteResourceOAuth2Authorization(sdk.WithUserSession(ctx, s.user), pending.required, identityapi.Sensitive(state), identityapi.Sensitive(completion))
-
-	a.mu.Lock()
-	if a.sessions[s.user.ID] == s && s.ctx.Err() == nil {
-		if err == nil {
-			s.githubAuthorizationCompleted = true
-		}
-		if s.turn.ID == pending.turnID && s.pendingAuthorization == pending {
-			if err == nil {
-				s.pendingAuthorization, s.authorizationURL = nil, ""
-			} else {
-				pending.submitting = false
-			}
-		}
-	}
-	a.mu.Unlock()
-	if err != nil {
-		http.Error(w, "GitHub 授权未完成", http.StatusBadGateway)
-		return
-	}
-	http.Redirect(w, r, githubAuthorizationSuccessPath, http.StatusSeeOther)
-}
-
-const githubAuthorizationSuccessPath = "/github/authorization-success"
-
-const githubAuthorizationSuccessPage = `<!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>GitHub 授权完成</title><body>
-<p id="github-authorization-close-status" role="status">GitHub 授权完成。请关闭此窗口，回到原聊天页</p>
-<script src="/github-authorization-success.js" defer></script>
-</body></html>`
-
-func (a *app) githubAuthorizationSuccess(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	s := a.getSession(r)
-	a.mu.Lock()
-	completed := s != nil && s.ctx.Err() == nil && s.githubAuthorizationCompleted
-	a.mu.Unlock()
-	if !completed {
-		http.Error(w, "GitHub 授权未完成", http.StatusForbidden)
-		return
-	}
-	w.Header().Set("Content-Security-Policy", w.Header().Get("Content-Security-Policy")+"; script-src 'self'")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if _, err := w.Write([]byte(githubAuthorizationSuccessPage)); err != nil {
-		klog.V(4).InfoS("GitHub authorization success page could not be written")
-	}
-}
-
-const githubAuthorizationSuccessScript = `(() => {
-  const status = document.getElementById('github-authorization-close-status');
-  const manualCloseMessage = status.textContent;
-  status.textContent = 'GitHub 授权完成，正在关闭…';
-  window.setTimeout(() => {
-    status.textContent = manualCloseMessage;
-    window.close();
-  }, 1000);
-})();
-`
-
-func serveGitHubAuthorizationSuccessScript(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	if _, err := w.Write([]byte(githubAuthorizationSuccessScript)); err != nil {
-		klog.V(4).InfoS("GitHub authorization success script could not be written")
-	}
-}
-
-func (p *pendingGitHubAuthorization) matchesState(state string) bool {
-	u, err := url.Parse(string(p.required.AuthorizationURL))
-	if err != nil {
-		return false
-	}
-	query, err := url.ParseQuery(u.RawQuery)
-	return err == nil && len(query["state"]) == 1 && equal(state, query.Get("state"))
 }
 
 var chatPage = template.Must(template.New("chat").Parse(`<!doctype html>

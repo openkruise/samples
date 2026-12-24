@@ -51,16 +51,6 @@ type session struct {
 	cancel                          context.CancelFunc
 	busy                            bool
 	turn                            chatTurn
-	pendingAuthorization            *pendingGitHubAuthorization
-	githubAuthorizationCompleted    bool
-}
-
-// pendingGitHubAuthorization 由 app.mu 保护。
-type pendingGitHubAuthorization struct {
-	turnID     string
-	required   *sdk.ResourceResult
-	ctx        context.Context
-	submitting bool
 }
 
 func setCookie(w http.ResponseWriter, name, value string, expires time.Time) {

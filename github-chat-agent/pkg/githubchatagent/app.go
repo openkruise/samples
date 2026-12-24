@@ -168,9 +168,7 @@ type identityDiagnosticsTransport struct {
 func (t identityDiagnosticsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(r)
 	switch r.URL.Path {
-	case identityapi.ExchangePrincipalTokenPath,
-		identityapi.GetResourceOAuth2TokenPath,
-		identityapi.CompleteResourceOAuth2AuthorizationPath:
+	case identityapi.ExchangePrincipalTokenPath, identityapi.GetResourceOAuth2TokenPath:
 	default:
 		return resp, err
 	}
@@ -254,9 +252,6 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("GET /github-authorization.js", serveGitHubAuthorizationScript)
 	mux.HandleFunc("GET /login", a.startLogin)
 	mux.HandleFunc("GET /oidc/callback", a.callback)
-	mux.HandleFunc("GET /github/authorization-complete", a.completeGitHubAuthorization)
-	mux.HandleFunc("GET "+githubAuthorizationSuccessPath, a.githubAuthorizationSuccess)
-	mux.HandleFunc("GET /github-authorization-success.js", serveGitHubAuthorizationSuccessScript)
 	mux.HandleFunc("POST /chat", a.chat)
 	mux.HandleFunc("POST /logout", a.logout)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
