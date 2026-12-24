@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/go-jose/go-jose/v4 v4.1.9
-	github.com/openkruise/agents v0.0.0-20261222054347-2b5077807699
+	github.com/openkruise/agents v0.0.0-20261224054956-11b93925fdb2
 	golang.org/x/oauth2 v0.38.0
 	k8s.io/klog/v2 v2.140.0
 )
@@ -67,4 +67,4 @@ require (
 )
 
 // Remove this replacement once the delegation SDK is available upstream.
-replace github.com/openkruise/agents v0.0.0-20261222054347-2b5077807699 => github.com/zmberg/agents v0.0.0-20261222054347-2b5077807699
+replace github.com/openkruise/agents v0.0.0-20261224054956-11b93925fdb2 => github.com/zmberg/agents v0.0.0-20261224054956-11b93925fdb2

@@ -110,14 +110,21 @@ func testChatGitHubUser(t *testing.T, scenario string) {
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	})
-	mux.HandleFunc("POST "+identityapi.ExchangePrincipalTokenPath, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /oauth2/exchange-principal-token", func(w http.ResponseWriter, r *http.Request) {
 		exchanges.Add(1)
-		var input identityapi.ExchangePrincipalTokenRequest
-		if r.Header.Get("Authorization") != "Bearer test-agent-token" || json.NewDecoder(r.Body).Decode(&input) != nil || input.IDToken != "test-id-token" {
-			t.Error("principal exchange must use the workload file and signed-in session")
+		var input map[string]string
+		if r.Header.Get("Authorization") != "Bearer test-agent-token" || len(r.Header.Values("X-Api-Action-Name")) != 0 ||
+			json.NewDecoder(r.Body).Decode(&input) != nil || len(input) != 1 || input["userToken"] != "test-id-token" {
+			t.Error("principal exchange must send the Agent Token as Bearer, no action header, and only userToken in JSON")
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(identityapi.ExchangePrincipalTokenResponse{PrincipalToken: "test-principal", ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"accessToken":           "test-principal",
+			"accessTokenExpiration": time.Now().Add(time.Hour).UTC(),
+			"requestId":             "fixture-exchange",
+		}); err != nil {
 			t.Error("principal fixture could not be written")
 		}
 	})
